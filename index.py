@@ -21,6 +21,12 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+from pipeline import (
+    persist_sqlserver_pipeline,
+    transform_dataframe,
+    validate_dataframe,
+)
+
 # --------------------------------------------------------------------------- #
 # Helpers puros (sem dependencia do Streamlit) - testaveis em isolamento
 # --------------------------------------------------------------------------- #
@@ -436,6 +442,38 @@ def main():
     )
     default_pessoa = guess_ident_col(df)
 
+    with st.sidebar:
+        st.divider()
+        st.subheader("Validação e tipos")
+        required_input = st.text_input(
+            "Colunas obrigatórias (separadas por vírgula)",
+            help="A validação reporta erro quando uma coluna informada não existe.",
+        )
+        date_cols = st.multiselect("Colunas de data", df.columns.tolist())
+        numeric_type_cols = st.multiselect(
+            "Colunas que devem ser numéricas",
+            df.columns.tolist(),
+            default=num_cols,
+        )
+
+    required_cols = [
+        column.strip()
+        for column in required_input.split(",")
+        if column.strip()
+    ]
+    validation_report = validate_dataframe(
+        df,
+        required_columns=required_cols,
+        date_columns=date_cols,
+        numeric_columns=numeric_type_cols,
+        duplicate_source=base,
+    )
+    treated_df = transform_dataframe(
+        df,
+        date_columns=date_cols,
+        numeric_columns=numeric_type_cols,
+    )
+
     col_unidade = st.selectbox(
         "Coluna de Unidade", df.columns, key="col_unidade",
         index=_default_index(default_unidade),
@@ -516,36 +554,83 @@ def main():
     # ------------------------------ Aba Dashboard -------------------------- #
     with tab_dash:
         st.subheader("Dashboard dinamico")
-        if num_cols:
-            col_valor = st.selectbox("Coluna de valor (numerica)", num_cols, key="col_valor")
-            col_cat = st.selectbox("Coluna de categoria", cat_cols + num_cols, key="col_cat",
-                                   index=0)
+        dashboard_df = treated_df.copy()
+        with st.expander("Filtros do dashboard", expanded=True):
+            for column in categorical_columns(dashboard_df):
+                options = dashboard_df[column].dropna().unique().tolist()
+                if 0 < len(options) <= 100:
+                    selected = st.multiselect(
+                        f"Filtrar {column}",
+                        options=options,
+                        default=options,
+                        key=f"dashboard_filter_{column}",
+                    )
+                    if len(selected) < len(options):
+                        dashboard_df = dashboard_df[
+                            dashboard_df[column].isin(selected)
+                        ]
+            for column in num_cols:
+                values = pd.to_numeric(dashboard_df[column], errors="coerce").dropna()
+                if not values.empty and values.min() < values.max():
+                    lower, upper = st.slider(
+                        f"Faixa de {column}",
+                        min_value=float(values.min()),
+                        max_value=float(values.max()),
+                        value=(float(values.min()), float(values.max())),
+                        key=f"dashboard_range_{column}",
+                    )
+                    numeric_values = pd.to_numeric(
+                        dashboard_df[column], errors="coerce"
+                    )
+                    dashboard_df = dashboard_df[
+                        numeric_values.between(lower, upper)
+                    ]
+
+        dashboard_num_cols = numeric_columns(dashboard_df)
+        dashboard_cat_cols = categorical_columns(dashboard_df)
+        if dashboard_num_cols and not dashboard_df.empty:
+            col_valor = st.selectbox(
+                "Coluna de valor (numerica)",
+                dashboard_num_cols,
+                key="col_valor",
+            )
+            category_options = dashboard_cat_cols + dashboard_num_cols
+            col_cat = st.selectbox(
+                "Coluna de categoria",
+                category_options,
+                key="col_cat",
+                index=0,
+            )
             col_color = st.selectbox(
-                "Coluna de cor (opcional)", ["(nenhuma)"] + df.columns.tolist(),
+                "Coluna de cor (opcional)",
+                ["(nenhuma)"] + dashboard_df.columns.tolist(),
                 key="col_color",
             )
             chart_type = st.selectbox(
-                "Tipo de grafico", ["Barras", "Pizza", "Linha", "Dispersao"], key="chart_type"
+                "Tipo de grafico",
+                ["Barras", "Pizza", "Linha", "Dispersao"],
+                key="chart_type",
             )
             color_col = None if col_color == "(nenhuma)" else col_color
-            fig = build_chart(df, chart_type, col_cat, col_valor, color_col)
+            fig = build_chart(
+                dashboard_df, chart_type, col_cat, col_valor, color_col
+            )
             if fig is None:
                 st.warning("Sem dados numericos suficientes para o grafico.")
             else:
                 st.plotly_chart(fig, width="stretch")
         else:
-            st.warning(
-                "Nenhuma coluna numerica encontrada. Ative a conversao numerica "
-                "ou envie um arquivo com valores numericos."
-            )
+            st.warning("Sem dados numéricos disponíveis após aplicar os filtros.")
 
         st.subheader("Valor Total por Unidade de Operacao")
-        if num_cols:
+        if dashboard_num_cols and not dashboard_df.empty:
             col_valor_unidade = st.selectbox(
-                "Coluna de valor para a unidade", num_cols, key="col_valor_unidade"
+                "Coluna de valor para a unidade",
+                dashboard_num_cols,
+                key="col_valor_unidade",
             )
             try:
-                dfn = df.copy()
+                dfn = dashboard_df.copy()
                 dfn[col_valor_unidade] = pd.to_numeric(dfn[col_valor_unidade], errors="coerce")
                 resumo_valor = (
                     dfn.groupby(col_unidade, dropna=False)[col_valor_unidade]
@@ -579,31 +664,63 @@ def main():
         st.subheader("Tipos das colunas")
         tipos = pd.DataFrame(
             {
-                "Coluna": df.columns,
-                "Tipo": [str(df[c].dtype) for c in df.columns],
-                "Valores ausentes": [int(df[c].isna().sum()) for c in df.columns],
-                "Percentual ausente": [
-                    f"{df[c].isna().mean() * 100:.1f}%" for c in df.columns
+                "Coluna": treated_df.columns,
+                "Tipo": [str(treated_df[c].dtype) for c in treated_df.columns],
+                "Valores ausentes": [
+                    int(treated_df[c].isna().sum()) for c in treated_df.columns
                 ],
-                "Valores unicos": [df[c].nunique(dropna=True) for c in df.columns],
+                "Percentual ausente": [
+                    f"{treated_df[c].isna().mean() * 100:.1f}%"
+                    for c in treated_df.columns
+                ],
+                "Valores unicos": [
+                    treated_df[c].nunique(dropna=True) for c in treated_df.columns
+                ],
             }
         )
         st.dataframe(tipos, width="stretch")
 
-        st.subheader("Inconsistencias encontradas")
-        inconsistencias = []
-        if df.isnull().values.any():
-            inconsistencias.append("Existem valores ausentes na base.")
-        if df.duplicated().any():
-            inconsistencias.append("Existem linhas duplicadas na base.")
-        vazias = df.columns[df.isna().all()].tolist()
-        if vazias:
-            inconsistencias.append(f"Colunas totalmente vazias: {vazias}")
-        if not inconsistencias:
-            st.success("Nenhuma inconsistencia encontrada.")
+        st.subheader("Relatório de validação")
+        errors = int(validation_report["severity"].eq("error").sum())
+        warnings = int(validation_report["severity"].eq("warning").sum())
+        metric_error, metric_warning = st.columns(2)
+        metric_error.metric("Erros", errors)
+        metric_warning.metric("Avisos", warnings)
+        if validation_report.empty:
+            st.success("Nenhuma inconsistência encontrada.")
         else:
-            for inc in inconsistencias:
-                st.warning(inc)
+            st.dataframe(validation_report, width="stretch")
+            st.download_button(
+                "Baixar relatório de validação",
+                to_csv_bytes(validation_report),
+                file_name="relatorio_validacao.csv",
+                mime="text/csv",
+                key="dl_validation_report",
+            )
+
+        connection_string = os.getenv("SQLSERVER_CONNECTION_STRING")
+        st.subheader("Pipeline SQL Server")
+        if connection_string:
+            if st.button("Persistir pipeline no SQL Server"):
+                try:
+                    result = persist_sqlserver_pipeline(
+                        base,
+                        treated_df,
+                        validation_report,
+                        uploaded.name,
+                        connection_string,
+                    )
+                    st.success(
+                        f"Execução {result['run_id']} concluída: "
+                        f"{result['treated_rows']} linhas na camada treated."
+                    )
+                except Exception as exc:
+                    st.error(f"Falha ao executar o pipeline: {exc}")
+        else:
+            st.info(
+                "Configure SQLSERVER_CONNECTION_STRING para habilitar a "
+                "persistência. A validação e os dashboards funcionam sem SQL Server."
+            )
 
 
 if __name__ == "__main__":
