@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Aplicacao Streamlit para analise de planilhas Excel e CSV.
 
 Funcionalidades:
@@ -15,11 +14,15 @@ import csv
 import io
 import os
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
+from typing import SupportsFloat
 
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+from plotly.graph_objs._figure import Figure
+from sqlalchemy.exc import SQLAlchemyError
 
 from pipeline import (
     persist_sqlserver_pipeline,
@@ -35,7 +38,7 @@ ENCODINGS = ["utf-8-sig", "utf-8", "cp1252", "latin-1"]
 DELIMITERS = ";,\t|"
 
 
-def _br_to_float(value):
+def _br_to_float(value: object) -> float | None:
     """Converte um valor isolado no formato brasileiro para float.
 
     Regra: o ultimo separador (',' ou '.') e o decimal; os demais sao
@@ -73,14 +76,14 @@ def detect_delimiter(text: str) -> str:
     """Detecta o delimitador mais provavel em um CSV."""
     try:
         return csv.Sniffer().sniff(text[:8192], delimiters=DELIMITERS).delimiter
-    except Exception:
+    except csv.Error:
         return ";"
 
 
-def make_unique_columns(cols) -> list:
+def make_unique_columns(cols: Iterable[object]) -> list[str]:
     """Garante nomes de coluna unicos, preservando os nomes originais."""
-    seen = {}
-    result = []
+    seen: dict[str, int] = {}
+    result: list[str] = []
     for i, col in enumerate(cols):
         col = str(col).strip()
         if col == "":
@@ -91,7 +94,9 @@ def make_unique_columns(cols) -> list:
     return result
 
 
-def clean_columns(raw: pd.DataFrame, header_idx: int) -> pd.DataFrame:
+def clean_columns(
+    raw: pd.DataFrame, header_idx: int
+) -> pd.DataFrame:
     """Usa a linha escolhida como cabecalho e limpa os nomes das colunas."""
     if header_idx >= len(raw):
         header_idx = 0
@@ -102,7 +107,7 @@ def clean_columns(raw: pd.DataFrame, header_idx: int) -> pd.DataFrame:
     return df
 
 
-def _to_float(value):
+def _to_float(value: str | SupportsFloat) -> float | None:
     """Tenta converter um valor isolado para float (padrao ou formato BR)."""
     try:
         return float(value)
@@ -110,13 +115,19 @@ def _to_float(value):
         return _br_to_float(value)
 
 
-def try_convert_numeric(df: pd.DataFrame, threshold: float = 0.8) -> pd.DataFrame:
+def _strip_whitespace(value: object) -> object:
+    return value.strip() if isinstance(value, str) else value
+
+
+def try_convert_numeric(
+    df: pd.DataFrame, threshold: float = 0.8
+) -> pd.DataFrame:
     """Converte colunas de texto que sejam majoritariamente numericas.
 
     Para cada valor tenta o formato padrao e, na falha, o formato brasileiro
     (virgula decimal / ponto de milhar), comum em planilhas nacionais.
     """
-    out = df.copy()
+    out: pd.DataFrame = df.copy()
     for col in df.columns:
         dtype = out[col].dtype
         if not (pd.api.types.is_object_dtype(dtype) or pd.api.types.is_string_dtype(dtype)):
@@ -141,7 +152,7 @@ def clean_dataframe(
     """Aplica a equalizacao configurada na base de dados."""
     df = df.copy()
     if strip_ws:
-        df = df.map(lambda x: x.strip() if isinstance(x, str) else x)
+        df = df.map(_strip_whitespace)
     if drop_dup:
         df = df.drop_duplicates()
     if drop_empty_rows:
@@ -153,12 +164,12 @@ def clean_dataframe(
     return df.reset_index(drop=True)
 
 
-def numeric_columns(df: pd.DataFrame) -> list:
+def numeric_columns(df: pd.DataFrame) -> list[str]:
     """Colunas com tipo numerico (ou category numerica)."""
     return df.select_dtypes(include=["number"]).columns.tolist()
 
 
-def categorical_columns(df: pd.DataFrame) -> list:
+def categorical_columns(df: pd.DataFrame) -> list[str]:
     """Colunas nao numericas (texto, datas, booleanos)."""
     return [
         c
@@ -170,7 +181,8 @@ def categorical_columns(df: pd.DataFrame) -> list:
 def guess_group_col(df: pd.DataFrame) -> str:
     """Sugere uma coluna de agrupamento (baixa cardinalidade)."""
     cols = categorical_columns(df) + numeric_columns(df)
-    best, best_score = cols[0] if cols else df.columns[0], None
+    best: str = cols[0] if cols else str(df.columns[0])
+    best_score: float | None = None
     for col in cols:
         s = df[col].dropna()
         if len(s) == 0:
@@ -185,7 +197,7 @@ def guess_ident_col(df: pd.DataFrame) -> str:
     """Sugere uma coluna de identificador (alta cardinalidade)."""
     cols = categorical_columns(df) + numeric_columns(df)
     if not cols:
-        return df.columns[0]
+        return str(df.columns[0])
     return max(cols, key=lambda c: df[c].nunique(dropna=True))
 
 
@@ -214,7 +226,13 @@ def apurar(
     return res.sort_values("Total", ascending=False).reset_index(drop=True)
 
 
-def build_chart(df: pd.DataFrame, chart_type: str, col_cat: str, col_num: str, col_color: str = None):
+def build_chart(
+    df: pd.DataFrame,
+    chart_type: str,
+    col_cat: str,
+    col_num: str,
+    col_color: str | None = None,
+) -> Figure | None:
     """Monta o grafico solicitado a partir de colunas selecionadas."""
     dfn = df.copy()
     dfn[col_num] = pd.to_numeric(dfn[col_num], errors="coerce")
@@ -224,54 +242,74 @@ def build_chart(df: pd.DataFrame, chart_type: str, col_cat: str, col_num: str, c
     if col_color and col_color == col_cat:
         col_color = None
 
-    if chart_type == "Pizza":
-        agg = dfn.groupby(col_cat, dropna=False)[col_num].sum().reset_index()
-        agg = agg.sort_values(col_num, ascending=False)
-        return px.pie(
-            agg, names=col_cat, values=col_num, title="Participacao por Categoria"
+    def aggregate_sum(group_columns: list[str]) -> tuple[pd.DataFrame, str]:
+        value_column = "Total"
+        while value_column in group_columns:
+            value_column += "_"
+        agg = (
+            dfn.groupby(group_columns, dropna=False)[col_num]
+            .sum()
+            .rename(value_column)
+            .reset_index()
         )
+        return agg, value_column
+
+    if chart_type == "Pizza":
+        agg, value_column = aggregate_sum([col_cat])
+        agg = agg.sort_values(value_column, ascending=False)
+        figure: Figure = px.pie(
+            agg,
+            names=col_cat,
+            values=value_column,
+            title="Participacao por Categoria",
+        )
+        return figure
 
     if chart_type == "Linha":
-        agg = dfn.groupby(col_cat, dropna=False)[col_num].sum().reset_index()
-        return px.line(
-            agg, x=col_cat, y=col_num, markers=True, title="Evolucao por Categoria"
+        agg, value_column = aggregate_sum([col_cat])
+        figure = px.line(
+            agg,
+            x=col_cat,
+            y=value_column,
+            markers=True,
+            title="Evolucao por Categoria",
         )
+        return figure
 
     if chart_type == "Dispersao":
-        return px.scatter(
+        figure = px.scatter(
             dfn,
             x=dfn[col_num],
             y=dfn.index,
             color=col_cat if col_cat in dfn.columns else None,
             title=f"Distribuicao de {col_num}",
         )
+        return figure
 
     if col_color is not None:
-        agg = (
-            dfn.groupby([col_cat, col_color], dropna=False)[col_num]
-            .sum()
-            .reset_index()
-        )
-        return px.bar(
+        agg, value_column = aggregate_sum([col_cat, col_color])
+        figure = px.bar(
             agg,
             x=col_cat,
-            y=col_num,
+            y=value_column,
             color=col_color,
             title=f"Desempenho por {col_cat}",
             barmode="group",
             text_auto=True,
         )
+        return figure
 
-    agg = dfn.groupby(col_cat, dropna=False)[col_num].sum().reset_index()
-    return px.bar(
+    agg, value_column = aggregate_sum([col_cat])
+    figure = px.bar(
         agg,
         x=col_cat,
-        y=col_num,
+        y=value_column,
         color=col_cat,
         title=f"Desempenho por {col_cat}",
         barmode="group",
         text_auto=True,
     )
+    return figure
 
 
 def to_csv_bytes(df: pd.DataFrame) -> bytes:
@@ -289,24 +327,27 @@ def to_excel_bytes(df: pd.DataFrame) -> bytes:
 # --------------------------------------------------------------------------- #
 
 @st.cache_data(show_spinner=False)
-def load_excel_sheets(data: bytes):
+def load_excel_sheets(
+    data: bytes,
+) -> tuple[list[str], dict[str, pd.DataFrame]]:
     """Le todas as abas de um arquivo Excel como dados brutos (sem cabecalho)."""
     with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
         tmp.write(data)
         tmp_path = tmp.name
     try:
         xl = pd.ExcelFile(tmp_path)
+        sheet_names = [str(name) for name in xl.sheet_names]
         raw_by_sheet = {
             name: pd.read_excel(tmp_path, sheet_name=name, header=None)
-            for name in xl.sheet_names
+            for name in sheet_names
         }
-        return xl.sheet_names, raw_by_sheet
+        return sheet_names, raw_by_sheet
     finally:
         os.unlink(tmp_path)
 
 
 @st.cache_data(show_spinner=False)
-def load_csv_raw(data: bytes):
+def load_csv_raw(data: bytes) -> tuple[pd.DataFrame, str, str]:
     """Le um CSV como dados brutos, detectando encoding e delimitador."""
     encoding = detect_encoding(data)
     text = data.decode(encoding, errors="replace")
@@ -319,7 +360,7 @@ def load_csv_raw(data: bytes):
 # Interface
 # --------------------------------------------------------------------------- #
 
-def main():
+def main() -> None:
     st.set_page_config(page_title="Analisador de Planilhas", layout="wide")
 
     st.title("Analisador de Planilhas Excel e CSV")
@@ -345,6 +386,9 @@ def main():
 
     data = uploaded.getvalue()
     ext = Path(uploaded.name).suffix.lower()
+    raw: pd.DataFrame = pd.DataFrame()
+    raw_by_sheet: dict[str, pd.DataFrame] | None = None
+    choice: str = uploaded.name
 
     # --------------------------- Leitura do arquivo ------------------------ #
     try:
@@ -353,7 +397,7 @@ def main():
             st.caption(f"CSV detectado: delimitador {sep!r}, encoding {enc}")
             raw_by_sheet = None
         else:
-            sheet_names, raw_by_sheet = load_excel_sheets(data)
+            _, raw_by_sheet = load_excel_sheets(data)
             sep, enc = None, None
     except Exception as exc:  # noqa: BLE001
         st.error(f"Falha ao ler o arquivo: {exc}")
@@ -437,12 +481,12 @@ def main():
         st.warning("A base ficou vazia apos a limpeza. Ajuste as opcoes.")
         return
 
-    num_cols = numeric_columns(df)
-    cat_cols = categorical_columns(df)
+    num_cols: list[str] = numeric_columns(df)
+    cat_cols: list[str] = categorical_columns(df)
 
-    def _default_index(col):
+    def _default_index(col: str) -> int:
         if col in df.columns:
-            return df.columns.get_loc(col)
+            return df.columns.tolist().index(col)
         return 0
 
     default_unidade = guess_group_col(df)
@@ -452,6 +496,8 @@ def main():
     )
     default_pessoa = guess_ident_col(df)
 
+    column_options: list[str] = [str(column) for column in df.columns]
+
     with st.sidebar:
         st.divider()
         st.subheader("Validação e tipos")
@@ -459,14 +505,14 @@ def main():
             "Colunas obrigatórias (separadas por vírgula)",
             help="A validação reporta erro quando uma coluna informada não existe.",
         )
-        date_cols = st.multiselect("Colunas de data", df.columns.tolist())
-        numeric_type_cols = st.multiselect(
+        date_cols: list[str] = st.multiselect("Colunas de data", column_options)
+        numeric_type_cols: list[str] = st.multiselect(
             "Colunas que devem ser numéricas",
-            df.columns.tolist(),
+            column_options,
             default=num_cols,
         )
 
-    required_cols = [
+    required_cols: list[str] = [
         column.strip()
         for column in required_input.split(",")
         if column.strip()
@@ -485,15 +531,15 @@ def main():
     )
 
     col_unidade = st.selectbox(
-        "Coluna de Unidade", df.columns, key="col_unidade",
+        "Coluna de Unidade", column_options, key="col_unidade",
         index=_default_index(default_unidade),
     )
     col_carteira = st.selectbox(
-        "Coluna de Carteira", df.columns, key="col_carteira",
+        "Coluna de Carteira", column_options, key="col_carteira",
         index=_default_index(default_carteira),
     )
     col_pessoa = st.selectbox(
-        "Coluna de Pessoa / Identificador", df.columns, key="col_pessoa",
+        "Coluna de Pessoa / Identificador", column_options, key="col_pessoa",
         index=_default_index(default_pessoa),
     )
 
@@ -724,7 +770,7 @@ def main():
                         f"Execução {result['run_id']} concluída: "
                         f"{result['treated_rows']} linhas na camada treated."
                     )
-                except Exception as exc:
+                except (ImportError, OSError, SQLAlchemyError, TypeError, ValueError) as exc:
                     st.error(f"Falha ao executar o pipeline: {exc}")
         else:
             st.info(

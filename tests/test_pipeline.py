@@ -1,6 +1,25 @@
 import pandas as pd
+import pytest
 
+from index import build_chart
 from pipeline import transform_dataframe, validate_dataframe
+
+
+@pytest.mark.parametrize("chart_type", ["Barras", "Pizza", "Linha"])
+def test_chart_allows_same_column_for_category_and_numeric_value(chart_type):
+    df = pd.DataFrame({"amount": [1, 1, 2]})
+
+    figure = build_chart(df, chart_type, "amount", "amount")
+
+    assert figure is not None
+
+
+def test_bar_chart_allows_numeric_value_as_color_dimension():
+    df = pd.DataFrame({"category": ["A", "A", "B"], "amount": [1, 2, 2]})
+
+    figure = build_chart(df, "Barras", "category", "amount", "amount")
+
+    assert figure is not None
 
 
 def test_validation_reports_missing_columns_nulls_duplicates_and_invalid_types():
