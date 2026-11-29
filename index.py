@@ -323,9 +323,19 @@ def main():
     st.set_page_config(page_title="Analisador de Planilhas", layout="wide")
 
     st.title("Analisador de Planilhas Excel e CSV")
-    st.caption(
-        "Carregue um arquivo, escolha a aba e a linha de cabecalho, limpe os dados "
-        "e explore apuracoes, dashboards e qualidade de dados."
+    st.markdown(
+        """
+        **O que você pode fazer**
+
+        - **Importar e preparar:** carregar Excel/CSV, escolher a aba e o cabeçalho,
+          remover espaços, linhas duplicadas e dados vazios.
+        - **Validar a qualidade:** conferir colunas obrigatórias, valores nulos,
+          duplicidades, tipos e datas inválidas, com relatório para download.
+        - **Analisar:** apurar totais por unidade/carteira e explorar dashboards
+          com filtros por categoria e faixa numérica.
+        - **Exportar e persistir:** baixar os dados tratados em CSV/Excel e,
+          opcionalmente, salvar as camadas raw, staging e treated no SQL Server.
+        """
     )
 
     uploaded = st.file_uploader("Escolha um arquivo Excel (.xlsx) ou CSV", type=["xlsx", "csv"])
